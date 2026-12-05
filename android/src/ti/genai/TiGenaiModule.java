@@ -7,33 +7,44 @@
  */
 package ti.genai;
 
-import android.annotation.SuppressLint;
 import android.graphics.Bitmap;
-import android.os.Build;
 
 import androidx.annotation.NonNull;
-import androidx.annotation.RequiresApi;
-import androidx.camera.core.impl.utils.futures.FutureCallback;
-import androidx.camera.core.impl.utils.futures.Futures;
+import androidx.core.content.ContextCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mlkit.genai.common.DownloadCallback;
 import com.google.mlkit.genai.common.FeatureStatus;
 import com.google.mlkit.genai.common.GenAiException;
+import com.google.mlkit.genai.common.StreamingCallback;
 import com.google.mlkit.genai.imagedescription.ImageDescriber;
 import com.google.mlkit.genai.imagedescription.ImageDescriberOptions;
 import com.google.mlkit.genai.imagedescription.ImageDescription;
 import com.google.mlkit.genai.imagedescription.ImageDescriptionRequest;
+import com.google.mlkit.genai.imagedescription.ImageDescriptionResult;
+import com.google.mlkit.genai.prompt.Candidate;
+import com.google.mlkit.genai.prompt.GenerateContentRequest;
+import com.google.mlkit.genai.prompt.GenerateContentResponse;
+import com.google.mlkit.genai.prompt.Generation;
+import com.google.mlkit.genai.prompt.GenerativeModel;
+import com.google.mlkit.genai.prompt.ImagePart;
+import com.google.mlkit.genai.prompt.TextPart;
+import com.google.mlkit.genai.prompt.java.GenerativeModelFutures;
 import com.google.mlkit.genai.proofreading.Proofreader;
 import com.google.mlkit.genai.proofreading.ProofreaderOptions;
 import com.google.mlkit.genai.proofreading.Proofreading;
 import com.google.mlkit.genai.proofreading.ProofreadingRequest;
+import com.google.mlkit.genai.proofreading.ProofreadingResult;
+import com.google.mlkit.genai.proofreading.ProofreadingSuggestion;
 import com.google.mlkit.genai.rewriting.Rewriter;
 import com.google.mlkit.genai.rewriting.RewriterOptions;
 import com.google.mlkit.genai.rewriting.Rewriting;
 import com.google.mlkit.genai.rewriting.RewritingRequest;
+import com.google.mlkit.genai.rewriting.RewritingResult;
+import com.google.mlkit.genai.rewriting.RewritingSuggestion;
 import com.google.mlkit.genai.summarization.Summarization;
 import com.google.mlkit.genai.summarization.SummarizationRequest;
+import com.google.mlkit.genai.summarization.SummarizationResult;
 import com.google.mlkit.genai.summarization.Summarizer;
 import com.google.mlkit.genai.summarization.SummarizerOptions;
 
@@ -44,8 +55,13 @@ import org.appcelerator.kroll.common.Log;
 import org.appcelerator.titanium.TiApplication;
 import org.appcelerator.titanium.TiBlob;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 @Kroll.module(name = "TiGenai", id = "ti.genai")
 public class TiGenaiModule extends KrollModule {
@@ -122,10 +138,16 @@ public class TiGenaiModule extends KrollModule {
     private static final String EVENT_ERROR = "error";
     private static final String EVENT_STREAM_CHUNK = "streamChunk";
 
-    private Proofreader proofreader;
-    private Rewriter rewriter;
-    private Summarizer summarizer;
-    private ImageDescriber imageDescriber;
+    // Operation names. Every event of one feature carries the same name.
+    private static final String OP_PROMPT = "prompt";
+    private static final String OP_PROOFREADING = "proofreading";
+    private static final String OP_REWRITING = "rewriting";
+    private static final String OP_SUMMARIZATION = "summarization";
+    private static final String OP_IMAGE_DESCRIPTION = "imageDescription";
+    private static final String OP_CLEANUP = "cleanup";
+
+    // Features that still run. A feature closes its client when its operation ends.
+    private final Set<Feature<?>> activeFeatures = new HashSet<>();
 
     public TiGenaiModule() {
         super();
@@ -135,15 +157,101 @@ public class TiGenaiModule extends KrollModule {
     public static void onAppCreate(TiApplication app) {
     }
 
+    /**
+     * One ML Kit GenAI client together with one request.
+     * The shared pipeline in start() works on this interface for all features.
+     */
+    private interface Feature<R> {
+        ListenableFuture<Integer> checkStatus();
+
+        ListenableFuture<Void> download(DownloadCallback callback);
+
+        // A null callback runs the request without streaming.
+        ListenableFuture<R> run(StreamingCallback callback);
+
+        // Returns null if the result contains no text.
+        String text(R result);
+
+        void close();
+    }
+
+    // ==================== PROMPT ====================
+
+    @Kroll.method
+    public void prompt(KrollDict options) {
+        Log.d(LCAT, "Starting prompt operation");
+
+        if (!hasText(options, OP_PROMPT)) {
+            return;
+        }
+
+        String text = options.getString("text");
+        boolean streaming = options.optBoolean("streaming", false);
+        Bitmap bitmap = null;
+
+        if (options.containsKeyAndNotNull("image")) {
+            bitmap = getBitmap(options, OP_PROMPT);
+            if (bitmap == null) {
+                return;
+            }
+        }
+
+        Log.d(LCAT, "Prompt config - Text length: " + text.length() + ", Has image: " + (bitmap != null) + ", Streaming: " + streaming);
+
+        try {
+            GenerateContentRequest.Builder builder;
+            if (bitmap != null) {
+                builder = new GenerateContentRequest.Builder(new ImagePart(bitmap), new TextPart(text));
+            } else {
+                builder = new GenerateContentRequest.Builder(new TextPart(text));
+            }
+            GenerateContentRequest request = builder.build();
+            GenerativeModel model = Generation.INSTANCE.getClient();
+            GenerativeModelFutures client = GenerativeModelFutures.from(model);
+
+            start(OP_PROMPT, streaming, new Feature<GenerateContentResponse>() {
+                @Override
+                public ListenableFuture<Integer> checkStatus() {
+                    return client.checkStatus();
+                }
+
+                @Override
+                public ListenableFuture<Void> download(DownloadCallback callback) {
+                    return client.download(callback);
+                }
+
+                @Override
+                public ListenableFuture<GenerateContentResponse> run(StreamingCallback callback) {
+                    return callback == null ? client.generateContent(request) : client.generateContent(request, callback);
+                }
+
+                @Override
+                public String text(GenerateContentResponse result) {
+                    List<Candidate> candidates = result.getCandidates();
+                    if (candidates == null || candidates.isEmpty()) {
+                        return null;
+                    }
+                    return candidates.stream().map(Candidate::getText).collect(Collectors.joining(""));
+                }
+
+                @Override
+                public void close() {
+                    model.close();
+                }
+            });
+        } catch (Exception e) {
+            Log.e(LCAT, "Prompt - Request preparation failed: " + e.getMessage(), e);
+            fireErrorEvent(OP_PROMPT, "Request preparation failed: " + e.getMessage());
+        }
+    }
+
     // ==================== PROOFREADING ====================
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
     @Kroll.method
     public void proofread(KrollDict options) {
         Log.d(LCAT, "Starting proofread operation");
 
-        if (!options.containsKeyAndNotNull("text")) {
-            fireErrorEvent("proofread", "Missing required parameter: text");
+        if (!hasText(options, OP_PROOFREADING)) {
             return;
         }
 
@@ -152,23 +260,59 @@ public class TiGenaiModule extends KrollModule {
         int language = options.optInt("language", LANG_ENGLISH);
         boolean streaming = options.optBoolean("streaming", true);
 
+        Integer mappedLanguage = mapLanguageToProofreader(language);
+        if (mappedLanguage == null) {
+            fireUnsupportedLanguage(OP_PROOFREADING, language, "English, Japanese, Korean, German, French, Italian, Spanish");
+            return;
+        }
+
         Log.d(LCAT, "Proofread config - Text length: " + text.length() + ", InputType: " + inputType + ", Language: " + getLanguageName(language) + ", Streaming: " + streaming);
 
-        ProofreaderOptions proofreaderOptions = ProofreaderOptions.builder(TiApplication.getAppRootOrCurrentActivity()).setInputType(inputType).setLanguage(mapLanguageToProofreader(language)).build();
+        try {
+            ProofreaderOptions proofreaderOptions = ProofreaderOptions.builder(TiApplication.getInstance()).setInputType(inputType).setLanguage(mappedLanguage).build();
+            Proofreader client = Proofreading.getClient(proofreaderOptions);
+            ProofreadingRequest request = ProofreadingRequest.builder(text).build();
 
-        proofreader = Proofreading.getClient(proofreaderOptions);
-        prepareAndExecute(proofreader, text, streaming, "proofreading");
+            start(OP_PROOFREADING, streaming, new Feature<ProofreadingResult>() {
+                @Override
+                public ListenableFuture<Integer> checkStatus() {
+                    return client.checkFeatureStatus();
+                }
+
+                @Override
+                public ListenableFuture<Void> download(DownloadCallback callback) {
+                    return client.downloadFeature(callback);
+                }
+
+                @Override
+                public ListenableFuture<ProofreadingResult> run(StreamingCallback callback) {
+                    return callback == null ? client.runInference(request) : client.runInference(request, callback);
+                }
+
+                @Override
+                public String text(ProofreadingResult result) {
+                    List<ProofreadingSuggestion> suggestions = result.getResults();
+                    return suggestions == null || suggestions.isEmpty() ? null : suggestions.get(0).getText();
+                }
+
+                @Override
+                public void close() {
+                    client.close();
+                }
+            });
+        } catch (Exception e) {
+            Log.e(LCAT, "Proofread - Request preparation failed: " + e.getMessage(), e);
+            fireErrorEvent(OP_PROOFREADING, "Request preparation failed: " + e.getMessage());
+        }
     }
 
     // ==================== REWRITING ====================
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
     @Kroll.method
     public void rewrite(KrollDict options) {
         Log.d(LCAT, "Starting rewrite operation");
 
-        if (!options.containsKeyAndNotNull("text")) {
-            fireErrorEvent("rewrite", "Missing required parameter: text");
+        if (!hasText(options, OP_REWRITING)) {
             return;
         }
 
@@ -177,23 +321,59 @@ public class TiGenaiModule extends KrollModule {
         int language = options.optInt("language", LANG_ENGLISH);
         boolean streaming = options.optBoolean("streaming", true);
 
+        Integer mappedLanguage = mapLanguageToRewriter(language);
+        if (mappedLanguage == null) {
+            fireUnsupportedLanguage(OP_REWRITING, language, "English, Japanese, Korean, German, French, Italian, Spanish");
+            return;
+        }
+
         Log.d(LCAT, "Rewrite config - Text length: " + text.length() + ", OutputType: " + getRewriteTypeName(outputType) + ", Language: " + getLanguageName(language) + ", Streaming: " + streaming);
 
-        RewriterOptions rewriterOptions = RewriterOptions.builder(TiApplication.getAppRootOrCurrentActivity()).setOutputType(outputType).setLanguage(mapLanguageToRewriter(language)).build();
+        try {
+            RewriterOptions rewriterOptions = RewriterOptions.builder(TiApplication.getInstance()).setOutputType(outputType).setLanguage(mappedLanguage).build();
+            Rewriter client = Rewriting.getClient(rewriterOptions);
+            RewritingRequest request = RewritingRequest.builder(text).build();
 
-        rewriter = Rewriting.getClient(rewriterOptions);
-        prepareAndExecute(rewriter, text, streaming, "rewriting");
+            start(OP_REWRITING, streaming, new Feature<RewritingResult>() {
+                @Override
+                public ListenableFuture<Integer> checkStatus() {
+                    return client.checkFeatureStatus();
+                }
+
+                @Override
+                public ListenableFuture<Void> download(DownloadCallback callback) {
+                    return client.downloadFeature(callback);
+                }
+
+                @Override
+                public ListenableFuture<RewritingResult> run(StreamingCallback callback) {
+                    return callback == null ? client.runInference(request) : client.runInference(request, callback);
+                }
+
+                @Override
+                public String text(RewritingResult result) {
+                    List<RewritingSuggestion> suggestions = result.getResults();
+                    return suggestions == null || suggestions.isEmpty() ? null : suggestions.get(0).getText();
+                }
+
+                @Override
+                public void close() {
+                    client.close();
+                }
+            });
+        } catch (Exception e) {
+            Log.e(LCAT, "Rewrite - Request preparation failed: " + e.getMessage(), e);
+            fireErrorEvent(OP_REWRITING, "Request preparation failed: " + e.getMessage());
+        }
     }
 
     // ==================== SUMMARIZATION ====================
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
     @Kroll.method
     public void summarize(KrollDict options) {
         Log.d(LCAT, "Starting summarization operation");
 
-        if (!options.containsKeyAndNotNull("text")) {
-            fireErrorEvent("summarize", "Missing required parameter: text");
+        if (!hasText(options, OP_SUMMARIZATION)) {
             return;
         }
 
@@ -203,44 +383,105 @@ public class TiGenaiModule extends KrollModule {
         int language = options.optInt("language", LANG_ENGLISH);
         boolean streaming = options.optBoolean("streaming", true);
 
+        Integer mappedLanguage = mapLanguageToSummarizer(language);
+        if (mappedLanguage == null) {
+            fireUnsupportedLanguage(OP_SUMMARIZATION, language, "English, Japanese, Korean");
+            return;
+        }
+
         Log.d(LCAT, "Summarize config - Text length: " + text.length() + ", OutputType: " + getSummarizeTypeName(outputType) + ", InputType: " + (inputType == ARTICLE ? "ARTICLE" : "CONVERSATION") + ", Language: " + getLanguageName(language) + ", Streaming: " + streaming);
 
-        SummarizerOptions summarizerOptions = SummarizerOptions.builder(TiApplication.getAppRootOrCurrentActivity()).setOutputType(outputType).setInputType(inputType).setLanguage(mapLanguageToSummarizer(language)).build();
+        try {
+            SummarizerOptions summarizerOptions = SummarizerOptions.builder(TiApplication.getInstance()).setOutputType(outputType).setInputType(inputType).setLanguage(mappedLanguage).build();
+            Summarizer client = Summarization.getClient(summarizerOptions);
+            SummarizationRequest request = SummarizationRequest.builder(text).build();
 
-        summarizer = Summarization.getClient(summarizerOptions);
-        prepareAndExecute(summarizer, text, streaming, "summarization");
+            start(OP_SUMMARIZATION, streaming, new Feature<SummarizationResult>() {
+                @Override
+                public ListenableFuture<Integer> checkStatus() {
+                    return client.checkFeatureStatus();
+                }
+
+                @Override
+                public ListenableFuture<Void> download(DownloadCallback callback) {
+                    return client.downloadFeature(callback);
+                }
+
+                @Override
+                public ListenableFuture<SummarizationResult> run(StreamingCallback callback) {
+                    return callback == null ? client.runInference(request) : client.runInference(request, callback);
+                }
+
+                @Override
+                public String text(SummarizationResult result) {
+                    return result.getSummary();
+                }
+
+                @Override
+                public void close() {
+                    client.close();
+                }
+            });
+        } catch (Exception e) {
+            Log.e(LCAT, "Summarize - Request preparation failed: " + e.getMessage(), e);
+            fireErrorEvent(OP_SUMMARIZATION, "Request preparation failed: " + e.getMessage());
+        }
     }
 
     // ==================== IMAGE DESCRIPTION ====================
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
     @Kroll.method
     public void describeImage(KrollDict options) {
         Log.d(LCAT, "Starting image description operation");
 
-        if (!options.containsKeyAndNotNull("image")) {
-            fireErrorEvent("describeImage", "Missing required parameter: image (TiBlob)");
+        if (options == null || !options.containsKeyAndNotNull("image")) {
+            fireErrorEvent(OP_IMAGE_DESCRIPTION, "Missing required parameter: image (TiBlob)");
             return;
         }
 
-        Object imageObj = options.get("image");
-        Bitmap bitmap = null;
-
-        if (imageObj instanceof TiBlob blob) {
-            bitmap = blob.getImage();
-            Log.d(LCAT, "Image description - Bitmap size: " + bitmap.getWidth() + "x" + bitmap.getHeight());
-        } else {
-            fireErrorEvent("describeImage", "Invalid image parameter. Must be a TiBlob");
+        Bitmap bitmap = getBitmap(options, OP_IMAGE_DESCRIPTION);
+        if (bitmap == null) {
             return;
         }
 
         boolean streaming = options.optBoolean("streaming", true);
         Log.d(LCAT, "Image description config - Streaming: " + streaming);
 
-        ImageDescriberOptions imageDescriberOptions = ImageDescriberOptions.builder(TiApplication.getAppRootOrCurrentActivity()).build();
+        try {
+            ImageDescriberOptions imageDescriberOptions = ImageDescriberOptions.builder(TiApplication.getInstance()).build();
+            ImageDescriber client = ImageDescription.getClient(imageDescriberOptions);
+            ImageDescriptionRequest request = ImageDescriptionRequest.builder(bitmap).build();
 
-        imageDescriber = ImageDescription.getClient(imageDescriberOptions);
-        prepareAndExecuteImage(imageDescriber, bitmap, streaming);
+            start(OP_IMAGE_DESCRIPTION, streaming, new Feature<ImageDescriptionResult>() {
+                @Override
+                public ListenableFuture<Integer> checkStatus() {
+                    return client.checkFeatureStatus();
+                }
+
+                @Override
+                public ListenableFuture<Void> download(DownloadCallback callback) {
+                    return client.downloadFeature(callback);
+                }
+
+                @Override
+                public ListenableFuture<ImageDescriptionResult> run(StreamingCallback callback) {
+                    return callback == null ? client.runInference(request) : client.runInference(request, callback);
+                }
+
+                @Override
+                public String text(ImageDescriptionResult result) {
+                    return result.getDescription();
+                }
+
+                @Override
+                public void close() {
+                    client.close();
+                }
+            });
+        } catch (Exception e) {
+            Log.e(LCAT, "Image description - Request preparation failed: " + e.getMessage(), e);
+            fireErrorEvent(OP_IMAGE_DESCRIPTION, "Request preparation failed: " + e.getMessage());
+        }
     }
 
     // ==================== CLEANUP ====================
@@ -249,330 +490,221 @@ public class TiGenaiModule extends KrollModule {
     public void cleanup() {
         Log.d(LCAT, "Cleaning up GenAI resources");
 
+        List<Feature<?>> features;
+        synchronized (activeFeatures) {
+            features = new ArrayList<>(activeFeatures);
+            activeFeatures.clear();
+        }
+
+        boolean failed = false;
+        for (Feature<?> feature : features) {
+            try {
+                feature.close();
+            } catch (Exception e) {
+                failed = true;
+                Log.e(LCAT, "Error during cleanup: " + e.getMessage(), e);
+                fireErrorEvent(OP_CLEANUP, "Failed to cleanup resources: " + e.getMessage());
+            }
+        }
+
+        if (!failed) {
+            Log.i(LCAT, "All GenAI resources cleaned up successfully (" + features.size() + " client(s) closed)");
+        }
+    }
+
+    // ==================== PIPELINE ====================
+
+    private <R> void start(String operation, boolean streaming, Feature<R> feature) {
+        synchronized (activeFeatures) {
+            activeFeatures.add(feature);
+        }
+
         try {
-            if (proofreader != null) {
-                proofreader.close();
-                proofreader = null;
-                Log.d(LCAT, "Proofreader closed successfully");
-            }
-            if (rewriter != null) {
-                rewriter.close();
-                rewriter = null;
-                Log.d(LCAT, "Rewriter closed successfully");
-            }
-            if (summarizer != null) {
-                summarizer.close();
-                summarizer = null;
-                Log.d(LCAT, "Summarizer closed successfully");
-            }
-            if (imageDescriber != null) {
-                imageDescriber.close();
-                imageDescriber = null;
-                Log.d(LCAT, "ImageDescriber closed successfully");
-            }
-
-            Log.i(LCAT, "All GenAI resources cleaned up successfully");
+            addCallback(feature.checkStatus(),
+                featureStatus -> handleFeatureStatus(operation, streaming, feature, featureStatus),
+                thrown -> fail(operation, feature, "Feature status check failed: " + thrown.getMessage(), thrown));
         } catch (Exception e) {
-            Log.e(LCAT, "Error during cleanup: " + e.getMessage(), e);
-            fireErrorEvent("cleanup", "Failed to cleanup resources: " + e.getMessage());
+            fail(operation, feature, "Feature status check failed: " + e.getMessage(), e);
         }
     }
 
-    // ==================== HELPER METHODS ====================
-
-    @SuppressLint("RestrictedApi")
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private void prepareAndExecute(Object client, String text, boolean streaming, String operationType) {
-        ListenableFuture<Integer> future = null;
-
-        if (client instanceof Proofreader) {
-            future = ((Proofreader) client).checkFeatureStatus();
-        } else if (client instanceof Rewriter) {
-            future = ((Rewriter) client).checkFeatureStatus();
-        } else if (client instanceof Summarizer) {
-            future = ((Summarizer) client).checkFeatureStatus();
-        }
-
-        if (future == null) {
-            fireErrorEvent(operationType, "Invalid client type");
-            return;
-        }
-
-        Futures.addCallback(future, new FutureCallback<Integer>() {
-            @Override
-            public void onSuccess(Integer featureStatus) {
-                handleFeatureStatus(client, featureStatus, text, streaming, operationType);
-            }
-
-            @Override
-            public void onFailure(@NonNull Throwable thrown) {
-                Log.e(LCAT, operationType + " - Feature status check failed: " + thrown.getMessage(), thrown);
-                fireErrorEvent(operationType, "Feature status check failed: " + thrown.getMessage());
-            }
-        }, TiApplication.getAppRootOrCurrentActivity().getMainExecutor());
-    }
-
-    @SuppressLint("RestrictedApi")
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private void prepareAndExecuteImage(ImageDescriber client, Bitmap bitmap, boolean streaming) {
-        ListenableFuture<Integer> future = client.checkFeatureStatus();
-
-        Futures.addCallback(future, new FutureCallback<Integer>() {
-            @Override
-            public void onSuccess(Integer featureStatus) {
-                handleImageFeatureStatus(client, featureStatus, bitmap, streaming);
-            }
-
-            @Override
-            public void onFailure(@NonNull Throwable thrown) {
-                Log.e(LCAT, "Image description - Feature status check failed: " + thrown.getMessage(), thrown);
-                fireErrorEvent("imageDescription", "Feature status check failed: " + thrown.getMessage());
-            }
-        }, TiApplication.getAppRootOrCurrentActivity().getMainExecutor());
-    }
-
-    private void handleFeatureStatus(Object client, Integer featureStatus, String text, boolean streaming, String operationType) {
+    private <R> void handleFeatureStatus(String operation, boolean streaming, Feature<R> feature, Integer status) {
+        int featureStatus = status == null ? -1 : status;
         String statusName = getFeatureStatusName(featureStatus);
-        Log.d(LCAT, operationType + " - Feature status: " + statusName);
+        Log.d(LCAT, operation + " - Feature status: " + statusName);
 
-        fireStatusChangeEvent(operationType, featureStatus, statusName);
+        fireStatusChangeEvent(operation, featureStatus, statusName);
 
         switch (featureStatus) {
             case FeatureStatus.UNAVAILABLE:
-                Log.w(LCAT, operationType + " - Feature is unavailable on this device");
-                fireErrorEvent(operationType, "Feature unavailable on this device. Check device compatibility.");
+                fail(operation, feature, "Feature unavailable on this device. Check device compatibility.", null);
                 break;
 
             case FeatureStatus.DOWNLOADABLE:
-                Log.i(LCAT, operationType + " - Model needs to be downloaded. Starting download...");
-                downloadAndExecute(client, text, streaming, operationType);
+                Log.i(LCAT, operation + " - Model needs to be downloaded. Starting download...");
+                downloadAndExecute(operation, streaming, feature);
                 break;
 
             case FeatureStatus.DOWNLOADING:
-                Log.i(LCAT, operationType + " - Model is currently downloading. Waiting for completion...");
-                // Model is already downloading, we'll execute when ready
-                executeInference(client, text, streaming, operationType);
+                // ML Kit holds the request until the download that is in progress completes.
+                Log.i(LCAT, operation + " - Model is currently downloading. Inference starts after the download.");
+                executeInference(operation, streaming, feature);
                 break;
 
             case FeatureStatus.AVAILABLE:
-                Log.i(LCAT, operationType + " - Model is ready. Starting inference...");
-                executeInference(client, text, streaming, operationType);
+                Log.i(LCAT, operation + " - Model is ready. Starting inference...");
+                executeInference(operation, streaming, feature);
                 break;
 
             default:
-                Log.w(LCAT, operationType + " - Unknown feature status: " + featureStatus);
-                fireErrorEvent(operationType, "Unknown feature status: " + featureStatus);
+                fail(operation, feature, "Unknown feature status: " + featureStatus, null);
                 break;
         }
     }
 
-    private void handleImageFeatureStatus(ImageDescriber client, Integer featureStatus, Bitmap bitmap, boolean streaming) {
-        String statusName = getFeatureStatusName(featureStatus);
-        Log.d(LCAT, "Image description - Feature status: " + statusName);
-
-        fireStatusChangeEvent("imageDescription", featureStatus, statusName);
-
-        switch (featureStatus) {
-            case FeatureStatus.UNAVAILABLE:
-                Log.w(LCAT, "Image description - Feature is unavailable on this device");
-                fireErrorEvent("imageDescription", "Feature unavailable on this device. Check device compatibility.");
-                break;
-
-            case FeatureStatus.DOWNLOADABLE:
-                Log.i(LCAT, "Image description - Model needs to be downloaded. Starting download...");
-                downloadAndExecuteImage(client, bitmap, streaming);
-                break;
-
-            case FeatureStatus.DOWNLOADING:
-                Log.i(LCAT, "Image description - Model is currently downloading. Waiting for completion...");
-                executeImageInference(client, bitmap, streaming);
-                break;
-
-            case FeatureStatus.AVAILABLE:
-                Log.i(LCAT, "Image description - Model is ready. Starting inference...");
-                executeImageInference(client, bitmap, streaming);
-                break;
-
-            default:
-                Log.w(LCAT, "Image description - Unknown feature status: " + featureStatus);
-                fireErrorEvent("imageDescription", "Unknown feature status: " + featureStatus);
-                break;
-        }
-    }
-
-    private void downloadAndExecute(Object client, String text, boolean streaming, String operationType) {
+    private <R> void downloadAndExecute(String operation, boolean streaming, Feature<R> feature) {
         DownloadCallback callback = new DownloadCallback() {
+            private long totalBytes = -1;
+
             @Override
             public void onDownloadStarted(long bytesToDownload) {
-                Log.i(LCAT, operationType + " - Download started. Size: " + formatBytes(bytesToDownload));
-                fireDownloadProgressEvent(operationType, 0, bytesToDownload, "started");
+                totalBytes = bytesToDownload;
+                Log.i(LCAT, operation + " - Download started. Size: " + formatBytes(bytesToDownload));
+                fireDownloadProgressEvent(operation, 0, totalBytes, "started");
             }
 
             @Override
             public void onDownloadProgress(long totalBytesDownloaded) {
-                Log.d(LCAT, operationType + " - Download progress: " + formatBytes(totalBytesDownloaded));
-                fireDownloadProgressEvent(operationType, totalBytesDownloaded, -1, "downloading");
+                Log.d(LCAT, operation + " - Download progress: " + formatBytes(totalBytesDownloaded));
+                fireDownloadProgressEvent(operation, totalBytesDownloaded, totalBytes, "downloading");
             }
 
             @Override
             public void onDownloadCompleted() {
-                Log.i(LCAT, operationType + " - Download completed successfully");
-                fireDownloadProgressEvent(operationType, -1, -1, "completed");
-                executeInference(client, text, streaming, operationType);
+                Log.i(LCAT, operation + " - Download completed successfully");
+                fireDownloadProgressEvent(operation, totalBytes, totalBytes, "completed");
+                executeInference(operation, streaming, feature);
             }
 
             @Override
-            public void onDownloadFailed(GenAiException e) {
-                Log.e(LCAT, operationType + " - Download failed: " + e.getMessage());
-                fireErrorEvent(operationType, "Download failed: " + e.getMessage());
+            public void onDownloadFailed(@NonNull GenAiException e) {
+                fail(operation, feature, "Download failed: " + e.getMessage(), e);
             }
         };
 
-        if (client instanceof Proofreader) {
-            ((Proofreader) client).downloadFeature(callback);
-        } else if (client instanceof Rewriter) {
-            ((Rewriter) client).downloadFeature(callback);
-        } else if (client instanceof Summarizer) {
-            ((Summarizer) client).downloadFeature(callback);
-        }
-    }
-
-    private void downloadAndExecuteImage(ImageDescriber client, Bitmap bitmap, boolean streaming) {
-        client.downloadFeature(new DownloadCallback() {
-            @Override
-            public void onDownloadStarted(long bytesToDownload) {
-                Log.i(LCAT, "Image description - Download started. Size: " + formatBytes(bytesToDownload));
-                fireDownloadProgressEvent("imageDescription", 0, bytesToDownload, "started");
-            }
-
-            @Override
-            public void onDownloadProgress(long totalBytesDownloaded) {
-                Log.d(LCAT, "Image description - Download progress: " + formatBytes(totalBytesDownloaded));
-                fireDownloadProgressEvent("imageDescription", totalBytesDownloaded, -1, "downloading");
-            }
-
-            @Override
-            public void onDownloadCompleted() {
-                Log.i(LCAT, "Image description - Download completed successfully");
-                fireDownloadProgressEvent("imageDescription", -1, -1, "completed");
-                executeImageInference(client, bitmap, streaming);
-            }
-
-            @Override
-            public void onDownloadFailed(GenAiException e) {
-                Log.e(LCAT, "Image description - Download failed: " + e.getMessage());
-                fireErrorEvent("imageDescription", "Download failed: " + e.getMessage());
-            }
-        });
-    }
-
-    @SuppressLint("RestrictedApi")
-    private void executeInference(Object client, String text, boolean streaming, String operationType) {
         try {
-            if (streaming) {
-                executeStreamingInference(client, text, operationType);
-            } else {
-                executeNonStreamingInference(client, text, operationType);
-            }
+            feature.download(callback);
         } catch (Exception e) {
-            Log.e(LCAT, operationType + " - Inference execution failed: " + e.getMessage());
-            fireErrorEvent(operationType, "Inference failed: " + e.getMessage());
+            fail(operation, feature, "Download failed: " + e.getMessage(), e);
         }
     }
 
-    private void executeStreamingInference(Object client, String text, String operationType) {
-        Log.d(LCAT, operationType + " - Starting streaming inference");
+    private <R> void executeInference(String operation, boolean streaming, Feature<R> feature) {
+        Log.d(LCAT, operation + " - Starting " + (streaming ? "streaming" : "non-streaming") + " inference");
 
-        if (client instanceof Proofreader) {
-            ProofreadingRequest request = ProofreadingRequest.builder(text).build();
-            ((Proofreader) client).runInference(request, chunk -> {
-                Log.d(LCAT, operationType + " - Received stream chunk: " + chunk.length() + " chars");
-                fireStreamChunkEvent(operationType, chunk);
-            });
-        } else if (client instanceof Rewriter) {
-            RewritingRequest request = RewritingRequest.builder(text).build();
-            ((Rewriter) client).runInference(request, chunk -> {
-                Log.d(LCAT, operationType + " - Received stream chunk: " + chunk.length() + " chars");
-                fireStreamChunkEvent(operationType, chunk);
-            });
-        } else if (client instanceof Summarizer) {
-            SummarizationRequest request = SummarizationRequest.builder(text).build();
-            ((Summarizer) client).runInference(request, chunk -> {
-                Log.d(LCAT, operationType + " - Received stream chunk: " + chunk.length() + " chars");
-                fireStreamChunkEvent(operationType, chunk);
-            });
+        StreamingCallback streamingCallback = null;
+        if (streaming) {
+            streamingCallback = chunk -> fireStreamChunkEvent(operation, chunk);
         }
-    }
-
-    @SuppressLint("RestrictedApi")
-    private void executeNonStreamingInference(Object client, String text, String operationType) {
-        Log.d(LCAT, operationType + " - Starting non-streaming inference");
 
         try {
-            String result = null;
-
-            if (client instanceof Proofreader) {
-                ProofreadingRequest request = ProofreadingRequest.builder(text).build();
-                List<com.google.mlkit.genai.proofreading.ProofreadingSuggestion> suggestions = ((Proofreader) client).runInference(request).get().getResults();
-
-                if (suggestions != null && !suggestions.isEmpty()) {
-                    result = suggestions.get(0).getText();
-                    Log.d(LCAT, operationType + " - Received " + suggestions.size() + " suggestion(s)");
-                } else {
-                    Log.w(LCAT, operationType + " - No suggestions returned");
-                    fireErrorEvent(operationType, "No proofreading suggestions available");
+            addCallback(feature.run(streamingCallback), result -> {
+                String text = feature.text(result);
+                if (text == null) {
+                    fail(operation, feature, "No " + operation + " result available", null);
                     return;
                 }
-
-            } else if (client instanceof Rewriter) {
-                RewritingRequest request = RewritingRequest.builder(text).build();
-                List<com.google.mlkit.genai.rewriting.RewritingSuggestion> suggestions = ((Rewriter) client).runInference(request).get().getResults();
-
-                if (suggestions != null && !suggestions.isEmpty()) {
-                    result = suggestions.get(0).getText();
-                    Log.d(LCAT, operationType + " - Received " + suggestions.size() + " suggestion(s)");
-                } else {
-                    Log.w(LCAT, operationType + " - No suggestions returned");
-                    fireErrorEvent(operationType, "No rewriting suggestions available");
-                    return;
-                }
-
-            } else if (client instanceof Summarizer) {
-                SummarizationRequest request = SummarizationRequest.builder(text).build();
-                result = ((Summarizer) client).runInference(request).get().getSummary();
-            }
-
-            if (result != null) {
-                Log.i(LCAT, operationType + " - Inference completed. Result length: " + result.length() + " chars");
-                fireSuccessEvent(operationType, result);
-            }
-        } catch (ExecutionException | InterruptedException e) {
-            Log.e(LCAT, operationType + " - Non-streaming inference failed: " + e.getMessage(), e);
-            fireErrorEvent(operationType, "Inference failed: " + e.getMessage());
+                release(feature);
+                Log.i(LCAT, operation + " - Inference completed. Result length: " + text.length() + " chars");
+                fireSuccessEvent(operation, text);
+            }, thrown -> fail(operation, feature, "Inference failed: " + thrown.getMessage(), thrown));
+        } catch (Exception e) {
+            fail(operation, feature, "Inference failed: " + e.getMessage(), e);
         }
     }
 
-    @SuppressLint("RestrictedApi")
-    private void executeImageInference(ImageDescriber client, Bitmap bitmap, boolean streaming) {
-        try {
-            ImageDescriptionRequest request = ImageDescriptionRequest.builder(bitmap).build();
-
-            if (streaming) {
-                Log.d(LCAT, "Image description - Starting streaming inference");
-                client.runInference(request, chunk -> {
-                    Log.d(LCAT, "Image description - Received stream chunk: " + chunk.length() + " chars");
-                    fireStreamChunkEvent("imageDescription", chunk);
-                });
-            } else {
-                Log.d(LCAT, "Image description - Starting non-streaming inference");
-                String result = client.runInference(request).get().getDescription();
-                Log.i(LCAT, "Image description - Inference completed. Result length: " + result.length() + " chars");
-                fireSuccessEvent("imageDescription", result);
+    /**
+     * Calls one of the two handlers on the main thread when the future completes.
+     * The future is complete when the listener runs, so get() does not block.
+     */
+    private <T> void addCallback(ListenableFuture<T> future, Consumer<T> onSuccess, Consumer<Throwable> onFailure) {
+        future.addListener(() -> {
+            T result;
+            try {
+                result = future.get();
+            } catch (ExecutionException e) {
+                onFailure.accept(e.getCause() != null ? e.getCause() : e);
+                return;
+            } catch (Exception e) {
+                onFailure.accept(e);
+                return;
             }
-        } catch (ExecutionException | InterruptedException e) {
-            Log.e(LCAT, "Image description - Inference failed: " + e.getMessage(), e);
-            fireErrorEvent("imageDescription", "Inference failed: " + e.getMessage());
+
+            try {
+                onSuccess.accept(result);
+            } catch (Exception e) {
+                onFailure.accept(e);
+            }
+        }, ContextCompat.getMainExecutor(TiApplication.getInstance()));
+    }
+
+    private void fail(String operation, Feature<?> feature, String message, Throwable thrown) {
+        release(feature);
+        if (thrown != null) {
+            Log.e(LCAT, operation + " - " + message, thrown);
+        } else {
+            Log.w(LCAT, operation + " - " + message);
         }
+        fireErrorEvent(operation, message);
+    }
+
+    // Closes the client of a feature once. cleanup() can close it first.
+    private void release(Feature<?> feature) {
+        boolean wasActive;
+        synchronized (activeFeatures) {
+            wasActive = activeFeatures.remove(feature);
+        }
+        if (!wasActive) {
+            return;
+        }
+        try {
+            feature.close();
+        } catch (Exception e) {
+            Log.w(LCAT, "Failed to close client: " + e.getMessage());
+        }
+    }
+
+    // ==================== PARAMETER HELPERS ====================
+
+    private boolean hasText(KrollDict options, String operation) {
+        if (options == null || !options.containsKeyAndNotNull("text")) {
+            fireErrorEvent(operation, "Missing required parameter: text");
+            return false;
+        }
+        return true;
+    }
+
+    // Returns null and fires an error event if the "image" option is not a usable image.
+    private Bitmap getBitmap(KrollDict options, String operation) {
+        if (!(options.get("image") instanceof TiBlob blob)) {
+            fireErrorEvent(operation, "Invalid image parameter. Must be a TiBlob");
+            return null;
+        }
+
+        Bitmap bitmap = blob.getImage();
+        if (bitmap == null) {
+            fireErrorEvent(operation, "Invalid image parameter. The TiBlob does not contain an image");
+            return null;
+        }
+
+        Log.d(LCAT, operation + " - Bitmap size: " + bitmap.getWidth() + "x" + bitmap.getHeight());
+        return bitmap;
+    }
+
+    private void fireUnsupportedLanguage(String operation, int language, String supported) {
+        String message = "Language '" + getLanguageName(language) + "' is not supported. Supported: " + supported;
+        Log.w(LCAT, operation + " - " + message);
+        fireErrorEvent(operation, message);
     }
 
     // ==================== EVENT FIRING ====================
@@ -591,8 +723,8 @@ public class TiGenaiModule extends KrollModule {
         event.put("phase", phase);
         if (downloaded >= 0) event.put("downloaded", downloaded);
         if (total >= 0) event.put("total", total);
-        if (downloaded > 0 && total > 0) {
-            event.put("progress", (double) downloaded / total);
+        if (downloaded >= 0 && total > 0) {
+            event.put("progress", Math.min(1.0, (double) downloaded / total));
         }
         fireEvent(EVENT_DOWNLOAD_PROGRESS, event);
     }
@@ -621,8 +753,9 @@ public class TiGenaiModule extends KrollModule {
     }
 
     // ==================== LANGUAGE MAPPING ====================
+    // Each mapper returns null for a language that the feature does not support.
 
-    private int mapLanguageToProofreader(int lang) {
+    private Integer mapLanguageToProofreader(int lang) {
         return switch (lang) {
             case LANG_ENGLISH -> ProofreaderOptions.Language.ENGLISH;
             case LANG_JAPANESE -> ProofreaderOptions.Language.JAPANESE;
@@ -631,14 +764,11 @@ public class TiGenaiModule extends KrollModule {
             case LANG_FRENCH -> ProofreaderOptions.Language.FRENCH;
             case LANG_ITALIAN -> ProofreaderOptions.Language.ITALIAN;
             case LANG_SPANISH -> ProofreaderOptions.Language.SPANISH;
-            default -> {
-                Log.w(LCAT, "Proofreading - Language '" + getLanguageName(lang) + "' not supported. Falling back to English. Supported: English, Japanese, Korean, German, French, Italian, Spanish");
-                yield ProofreaderOptions.Language.ENGLISH;
-            }
+            default -> null;
         };
     }
 
-    private int mapLanguageToRewriter(int lang) {
+    private Integer mapLanguageToRewriter(int lang) {
         return switch (lang) {
             case LANG_ENGLISH -> RewriterOptions.Language.ENGLISH;
             case LANG_JAPANESE -> RewriterOptions.Language.JAPANESE;
@@ -647,22 +777,16 @@ public class TiGenaiModule extends KrollModule {
             case LANG_FRENCH -> RewriterOptions.Language.FRENCH;
             case LANG_ITALIAN -> RewriterOptions.Language.ITALIAN;
             case LANG_SPANISH -> RewriterOptions.Language.SPANISH;
-            default -> {
-                Log.w(LCAT, "Rewriting - Language '" + getLanguageName(lang) + "' not supported. Falling back to English. Supported: English, Japanese, Korean, German, French, Italian, Spanish");
-                yield RewriterOptions.Language.ENGLISH;
-            }
+            default -> null;
         };
     }
 
-    private int mapLanguageToSummarizer(int lang) {
+    private Integer mapLanguageToSummarizer(int lang) {
         return switch (lang) {
             case LANG_ENGLISH -> SummarizerOptions.Language.ENGLISH;
             case LANG_JAPANESE -> SummarizerOptions.Language.JAPANESE;
             case LANG_KOREAN -> SummarizerOptions.Language.KOREAN;
-            default -> {
-                Log.w(LCAT, "Summarization - Language '" + getLanguageName(lang) + "' not supported. Falling back to English. Supported: English, Japanese, Korean");
-                yield SummarizerOptions.Language.ENGLISH;
-            }
+            default -> null;
         };
     }
 

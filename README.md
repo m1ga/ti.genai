@@ -35,7 +35,7 @@ Building AI-powered features traditionally requires:
 
 ## Features
 
-Ti.GenAI provides 4 powerful on-device AI capabilities:
+Ti.GenAI provides 5 on-device AI capabilities:
 
 | Feature | Description | Use Cases |
 |---------|-------------|-----------|
@@ -43,6 +43,7 @@ Ti.GenAI provides 4 powerful on-device AI capabilities:
 | **✍️ Rewriting** | Transform text in 6 different styles | Social posts, professional emails, tone adjustment |
 | **📄 Summarization** | Generate 1-3 bullet point summaries | Article TL;DR, email previews, content digests |
 | **🖼️ Image Description** | Generate alt text from images | Accessibility, image search, content organization |
+| **💬 Prompt** | Send a free text prompt, with an optional image | Questions, classification, custom text tasks |
 
 ### Rewriting Styles
 
@@ -73,6 +74,8 @@ Ti.GenAI provides 4 powerful on-device AI capabilities:
 | French | ✅ | ✅ | ❌ |
 | Italian | ✅ | ✅ | ❌ |
 | Spanish | ✅ | ✅ | ❌ |
+
+If you pass a language that the feature does not support, the module fires an `error` event. The module does not run the request in English. This also applies to `LANG_PORTUGUESE` and `LANG_CHINESE`, which no feature supports at this time.
 
 ## Installation
 
@@ -109,11 +112,19 @@ var GenAI = require('ti.genai');
 ```javascript
 var GenAI = require('ti.genai');
 
-// Listen for results
+// Each chunk contains only the new text
+var corrected = '';
 GenAI.addEventListener('streamChunk', function(e) {
     if (e.operation === 'proofreading') {
-        console.log('Corrected: ' + e.text);
-        textField.value = e.text; // Update UI in real-time
+        corrected += e.text;
+        textField.value = corrected; // Update UI in real-time
+    }
+});
+
+// The complete text arrives when the operation ends
+GenAI.addEventListener('success', function(e) {
+    if (e.operation === 'proofreading') {
+        textField.value = e.text;
     }
 });
 
@@ -229,6 +240,36 @@ GenAI.STATUS_AVAILABLE    // Model ready to use
 
 ### Methods
 
+#### `prompt(options)`
+
+Send a free text prompt to Gemini Nano. You can add one image.
+
+```javascript
+GenAI.prompt({
+    text: String,           // Required: The prompt
+    image: TiBlob,          // Optional: Image that the prompt refers to
+    streaming: Boolean      // Optional: Stream results (default: false)
+});
+```
+
+The events use the operation name `prompt`. The method fires the same events as `proofread`.
+
+**Example:**
+```javascript
+GenAI.addEventListener('success', function(e) {
+    if (e.operation === 'prompt') {
+        console.log(e.text);
+    }
+});
+
+GenAI.prompt({
+    text: 'Write a title with five words for this photo',
+    image: imageView.toBlob()
+});
+```
+
+---
+
 #### `proofread(options)`
 
 Fix grammar and spelling errors in text.
@@ -245,8 +286,8 @@ GenAI.proofread({
 **Events Fired:**
 - `statusChange` - When feature status changes
 - `downloadProgress` - During model download
-- `streamChunk` - For each text chunk (if streaming: true)
-- `success` - Final result (if streaming: false)
+- `streamChunk` - For each new text chunk (if streaming: true)
+- `success` - Complete result when the operation ends (streaming: true and false)
 - `error` - On failure
 
 **Example:**
@@ -358,7 +399,7 @@ GenAI.describeImage({
 
 #### `cleanup()`
 
-Release all AI model resources. Call when done using GenAI features.
+Stop all operations that still run and release their resources. An operation that ends releases its own resources, so you only need `cleanup()` to stop work that is in progress. An operation that you stop fires an `error` event.
 
 ```javascript
 GenAI.cleanup();
@@ -387,7 +428,7 @@ Fired when feature availability status changes.
 
 ```javascript
 {
-    operation: String,    // 'proofreading', 'rewriting', 'summarization', 'imageDescription'
+    operation: String,    // 'prompt', 'proofreading', 'rewriting', 'summarization', 'imageDescription'
     status: Number,       // STATUS_* constant
     statusName: String    // Human-readable status
 }
@@ -434,12 +475,12 @@ GenAI.addEventListener('downloadProgress', function(e) {
 
 #### `streamChunk`
 
-Fired for each chunk of generated text (when streaming: true).
+Fired for each chunk of generated text (when streaming: true). A chunk contains only the new text, so you append it to the text that you already have.
 
 ```javascript
 {
     operation: String,    // Feature name
-    text: String          // Text chunk
+    text: String          // New text chunk
 }
 ```
 
@@ -459,7 +500,7 @@ GenAI.addEventListener('streamChunk', function(e) {
 
 #### `success`
 
-Fired with complete result (when streaming: false).
+Fired with the complete result when an operation ends. With streaming: true, the event follows the last `streamChunk` event.
 
 ```javascript
 {
@@ -577,8 +618,14 @@ function createEmailComposer() {
     
     GenAI.addEventListener('streamChunk', function(e) {
         if (e.operation === 'proofreading') {
-            emailField.value = e.text;
             statusLabel.text = 'Proofreading...';
+        }
+    });
+
+    GenAI.addEventListener('success', function(e) {
+        if (e.operation === 'proofreading') {
+            emailField.value = e.text;
+            statusLabel.text = 'Done';
         }
     });
     
@@ -987,6 +1034,7 @@ Create reusable event handler managers:
 ```javascript
 function createGenAIManager() {
     var handlers = {
+        prompt: [],
         proofreading: [],
         rewriting: [],
         summarization: [],
@@ -1154,6 +1202,16 @@ A: Runs efficiently on-device. Inference takes 1-3 seconds typically. Battery op
 ---
 
 ## Changelog
+
+### v2.1.0
+- Added the Prompt API: `prompt()` with an optional image.
+- Streaming operations now fire `success` with the complete text when they end.
+- Inference no longer blocks the main thread.
+- An unsupported language now fires an `error` event. Before, the module used English.
+- `downloadProgress` now contains `total` and `progress`.
+- Every event of a feature now uses the same `operation` name.
+- Fixed a crash on Android 8.0 and 8.1.
+- Each operation now releases its resources when it ends. `cleanup()` stops operations that still run.
 
 ### v2.0.0
 - ✅ Proofreading API

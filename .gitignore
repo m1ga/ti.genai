@@ -12,5 +12,7 @@ ios/ti.animation.xcodeproj/project.xcworkspace/xcuserdata/*
 ios/Cartfile.resolved
 ios/Carthage
 /android/.gradle
-/android/.settings/org.eclipse.buildship.core.prefs
+/android/.settings
+/android/.project
+/android/.classpath
 /ios/dist
